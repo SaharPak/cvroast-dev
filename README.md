@@ -23,7 +23,7 @@ This tool was built by an immigrant tech community trying to land roles in a mar
 ## Two ways to use it
 
 ### Web app (most people)
-Go to [cvroast.dev](https://cvroast.dev), paste your CV, get scored. One free roast per visitor per day. No signup, no API key, no install. Your CV is sent to Claude for scoring and immediately discarded.
+Go to [cvroast.dev](https://cvroast.dev), paste your CV, get scored. Three free roasts per visitor per day. No signup, no API key, no install. Your CV is sent to Claude for scoring and immediately discarded.
 
 ### Open-source skill (developers, power users, privacy-strict)
 Install this repo as a skill in Cursor, Claude Code, or OpenCode. Unlimited roasts. Your CV never leaves your machine. See [INSTALL.md](INSTALL.md).
