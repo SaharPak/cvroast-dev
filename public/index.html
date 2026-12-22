@@ -1162,7 +1162,7 @@
       <div class="jd-hint">We'll extract the job description automatically from the link.</div>
       <div class="jd-url-bar" id="jdUrlBar" style="display:none"></div>
       <div class="jd-or-divider">or paste the text</div>
-      <textarea class="cv-input" id="jdInput" style="min-height: 100px;" placeholder="Paste job description text here..."></textarea>
+      <textarea class="cv-input" id="jdInput" maxlength="20000" style="min-height: 100px;" placeholder="Paste job description text here..."></textarea>
     </div>
 
     <div class="input-footer">
@@ -1274,8 +1274,9 @@
   </div>
 </div>
 
-<script src="https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mammoth@1.8.0/mammoth.browser.min.js" integrity="sha384-/cXAMbzovUIKbBERjPmR3SnPTh8siWr5lsvFYj1Uq4XP0yaJUZJmsh0YXyGv5P0y" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js" integrity="sha384-948ahk4ZmxYVYOc+rxN1H2gM1EJ2Duhp7uHtZ4WSLkV4Vtx5MUqnV+l7u9B+jFv+" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.2/dist/purify.min.js" integrity="sha384-Zde7GXYEqivtf6MDEdlJYlSvFw8HvMuFNe97MxA/ZaALvsMNSB/+vUheqcIZyTlL" crossorigin="anonymous"></script>
 <script>
 const cvInput = document.getElementById('cvInput');
 const jdInput = document.getElementById('jdInput');
@@ -1290,6 +1291,30 @@ let lastResultMarkdown = '';
 let lastResultScore = 0;
 let usedAI = false;
 let currentRoastCount = 0;
+
+// --- Untrusted text ---
+// The roast quotes the CV and the job description, so it can carry someone else's
+// HTML. Only plain document markup gets through: no images, styles or forms.
+const ROAST_HTML = {
+  ALLOWED_TAGS: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'strong', 'em', 'del', 'code', 'pre',
+    'blockquote', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'a'],
+  ALLOWED_ATTR: ['href', 'align', 'start'],
+  ALLOW_DATA_ATTR: false,
+  ALLOW_ARIA_ATTR: false
+};
+
+function renderMarkdown(el, markdown) {
+  const ready = window.marked && window.DOMPurify && DOMPurify.isSupported;
+  el.style.whiteSpace = ready ? '' : 'pre-wrap';
+  if (ready) el.innerHTML = DOMPurify.sanitize(marked.parse(markdown), ROAST_HTML);
+  else el.textContent = markdown;
+}
+
+function escapeHtml(text) {
+  const el = document.createElement('div');
+  el.textContent = text;
+  return el.innerHTML;
+}
 
 // --- Shots tracking ---
 function getShotsToday() {
@@ -1403,7 +1428,7 @@ async function handleFileUpload(file) {
     return;
   }
 
-  fileBadge.innerHTML = '\u{1F4CE} ' + file.name + ' <button class="file-badge-clear" onclick="clearFile()" title="Remove file">\u00D7</button>';
+  fileBadge.innerHTML = '\u{1F4CE} ' + escapeHtml(file.name) + ' <button class="file-badge-clear" onclick="clearFile()" title="Remove file">\u00D7</button>';
   fileBadge.style.display = 'inline-flex';
   uploadZone.style.display = 'none';
 
@@ -1418,7 +1443,7 @@ async function handleFileUpload(file) {
     uploadStatus.style.color = 'var(--ok)';
     setTimeout(() => { uploadStatus.style.display = 'none'; uploadStatus.style.color = ''; }, 4000);
   } catch (err) {
-    uploadStatus.innerHTML = '\u2717 Failed to extract text: ' + err.message;
+    uploadStatus.innerHTML = '\u2717 Failed to extract text: ' + escapeHtml(err.message);
     uploadStatus.style.color = 'var(--bad)';
     setTimeout(() => { uploadStatus.style.display = 'none'; uploadStatus.style.color = ''; }, 5000);
   }
@@ -1432,9 +1457,33 @@ function clearFile() {
   cvInput.dispatchEvent(new Event('input'));
 }
 
+// import() and workers have no integrity attribute, so fetch each file with its
+// hash and load the verified copy.
+async function verifiedModuleUrl(url, integrity) {
+  const res = await fetch(url, { integrity });
+  if (!res.ok) throw new Error('PDF reader could not be loaded');
+  return URL.createObjectURL(new Blob([await res.arrayBuffer()], { type: 'text/javascript' }));
+}
+
+async function loadPdfjs() {
+  const base = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.9.155/build/';
+  const [lib, worker] = await Promise.all([
+    verifiedModuleUrl(base + 'pdf.min.mjs', 'sha384-Yw4pTrkymyfp/wv+Y5WT8asmcguuLMaa4rVm7i7SRthvUIAq83i8yVCk3nzzihT1'),
+    verifiedModuleUrl(base + 'pdf.worker.min.mjs', 'sha384-zXlf/1jgsWEGftAAYEUw4CojE26HeWIuqUaSVXXmPdJ5guxqXCg6qFjyf3RU6+xL')
+  ]);
+  const pdfjsLib = await import(lib);
+  pdfjsLib.GlobalWorkerOptions.workerSrc = worker;
+  return pdfjsLib;
+}
+
+let pdfjsPromise = null;
+
 async function extractPDF(file) {
-  const pdfjsLib = await import('https://cdn.jsdelivr.net/npm/pdfjs-dist@4.9.155/build/pdf.min.mjs');
-  pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.9.155/build/pdf.worker.min.mjs';
+  pdfjsPromise = pdfjsPromise || loadPdfjs();
+  const pdfjsLib = await pdfjsPromise.catch(err => {
+    pdfjsPromise = null; // let the next upload try again
+    throw err;
+  });
   const arrayBuffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
   let fullText = '';
@@ -1503,7 +1552,7 @@ async function fetchJdFromUrl(url) {
     jdUrlBar.className = 'jd-url-bar success';
     setTimeout(() => { jdUrlBar.style.display = 'none'; }, 4000);
   } catch (err) {
-    jdUrlBar.innerHTML = '\u2717 ' + err.message;
+    jdUrlBar.innerHTML = '\u2717 ' + escapeHtml(err.message);
     jdUrlBar.className = 'jd-url-bar error';
   }
 }
@@ -1635,7 +1684,7 @@ function renderAIResults(markdown, tokens) {
 
   const aiContainer = document.getElementById('aiResults');
   aiContainer.style.display = '';
-  document.getElementById('aiResultsContent').innerHTML = marked.parse(markdown);
+  renderMarkdown(document.getElementById('aiResultsContent'), markdown);
 
   const scoreMatch = markdown.match(/Score:\s*([\d.]+)\s*\/\s*5/i);
   lastResultScore = scoreMatch ? parseFloat(scoreMatch[1]) : 0;
@@ -1713,7 +1762,7 @@ function renderHeuristicResults(data) {
     container.innerHTML += `
       <div class="rewrite-item">
         <div class="rewrite-label rewrite-before">BEFORE</div>
-        <div class="rewrite-text before">${r.before}</div>
+        <div class="rewrite-text before">${escapeHtml(r.before)}</div>
         <div class="rewrite-label rewrite-after-label">AFTER</div>
         <div class="rewrite-text after">${r.after}</div>
         <div class="rewrite-why">${r.why}</div>

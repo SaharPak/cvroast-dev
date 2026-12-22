@@ -32,7 +32,7 @@ export default {
 
     if (url.pathname === '/api/fetch-jd') {
       if (request.method === 'OPTIONS') return handleCors();
-      if (request.method === 'POST') return handleFetchJd(request);
+      if (request.method === 'POST') return handleFetchJd(request, env);
       return new Response('Method not allowed', { status: 405 });
     }
 

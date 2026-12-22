@@ -12,8 +12,9 @@ node_modules/
 # Private notes (not for public repo)
 SATURDAY-CHECKLIST.md
 
-# Wrangler local dev
+# Wrangler local dev and bundle output
 .wrangler/
+tmp-bundle/
 
 # Cloudflare secrets
 .dev.vars
