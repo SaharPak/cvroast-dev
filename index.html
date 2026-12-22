@@ -1356,7 +1356,7 @@ function renderAIResults(markdown, tokens) {
   const badge = document.getElementById('tokenBadge');
   if (tokens && tokens.total > 0) {
     badge.style.display = '';
-    const cost = (tokens.input * 3 + tokens.output * 15) / 1_000_000;
+    const cost = (tokens.input * 2 + tokens.output * 10) / 1_000_000;
     document.getElementById('tokenCost').textContent = '\u2014 that\u2019s ~$' + cost.toFixed(2) + ' of AI firepower';
     document.getElementById('tokenBreakdown').textContent = '(' + tokens.input.toLocaleString() + ' in \u2192 ' + tokens.output.toLocaleString() + ' out)';
     animateCount(document.getElementById('tokenTotal'), tokens.total, 800);
