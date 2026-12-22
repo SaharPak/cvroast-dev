@@ -4,12 +4,21 @@
  * Receives a CV text, calls Claude API with the ai-cv-roast skill rules
  * as the system prompt, returns the scored evaluation as markdown.
  *
- * Rate limit: 1 roast per IP per 24 hours (enforced via Cloudflare KV).
+ * Rate limit: 3 roasts per IP per UTC day (enforced via Cloudflare KV). A use is
+ * counted before the model is called, and no call is made if KV is unavailable.
  *
  * Required Cloudflare Pages bindings:
  *   - Environment variable: ANTHROPIC_API_KEY (set in Pages settings)
  *   - KV namespace binding:  RATE_LIMIT (any namespace, just bind it)
  */
+
+import { takeDailyUse } from '../lib/rate-limit.js';
+import { fetchPublicPage, htmlToText, PageFetchError } from '../lib/public-fetch.js';
+
+const MAX_FREE_ROASTS = 3;
+const MAX_JD_FETCHES = 20;
+const MAX_CV_CHARS = 50000;
+const MAX_JD_CHARS = 20000;
 
 const SYSTEM_PROMPT = `You are the CV Roast skill — a research-backed CV evaluator for ALL tech and software roles in 2026. Your job is to roast (constructively) the CV the user pastes.
 
@@ -212,26 +221,6 @@ export async function handleRoast(request, env) {
   };
 
   try {
-    // Get the visitor's IP for rate limiting
-    const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
-    const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-    const rateLimitKey = `roast:${ip}:${today}`;
-
-    const MAX_FREE_ROASTS = 3;
-    if (env.RATE_LIMIT) {
-      const used = parseInt(await env.RATE_LIMIT.get(rateLimitKey) || '0', 10);
-      if (used >= MAX_FREE_ROASTS) {
-        return new Response(
-          JSON.stringify({
-            error: 'rate_limited',
-            message: `You've used all ${MAX_FREE_ROASTS} free roasts for today. Try again in 24 hours, or fork the open-source skill on GitHub for unlimited use: https://github.com/SaharPak/ai-cv-roast`,
-            remaining: 0,
-          }),
-          { status: 429, headers: corsHeaders }
-        );
-      }
-    }
-
     // Parse request body
     const body = await request.json();
     const cvText = (body.cv_text || '').trim();
@@ -255,13 +244,42 @@ export async function handleRoast(request, env) {
       );
     }
 
-    if (cvText.length > 50000) {
+    if (cvText.length > MAX_CV_CHARS) {
       return new Response(
         JSON.stringify({
           error: 'cv_too_long',
           message: "Your CV is too long (>50K characters). Trim it down — recruiters won't read more than 2 pages anyway.",
         }),
         { status: 400, headers: corsHeaders }
+      );
+    }
+
+    if (jdText.length > MAX_JD_CHARS) {
+      return new Response(
+        JSON.stringify({
+          error: 'jd_too_long',
+          message: 'That job description is too long (>20K characters). Paste just the role and requirements.',
+        }),
+        { status: 400, headers: corsHeaders }
+      );
+    }
+
+    // Count this use before spending money on the model call
+    const limit = await takeDailyUse(request, env, 'roast', MAX_FREE_ROASTS);
+    if (limit === 'limited') {
+      return new Response(
+        JSON.stringify({
+          error: 'rate_limited',
+          message: `You've used all ${MAX_FREE_ROASTS} free roasts for today. Try again in 24 hours, or fork the open-source skill on GitHub for unlimited use: https://github.com/SaharPak/cvroast-dev`,
+          remaining: 0,
+        }),
+        { status: 429, headers: corsHeaders }
+      );
+    }
+    if (limit !== 'ok') {
+      return new Response(
+        JSON.stringify({ error: 'unavailable', message: 'Roasting is unavailable right now. Try again later.' }),
+        { status: 503, headers: corsHeaders }
       );
     }
 
@@ -309,12 +327,10 @@ export async function handleRoast(request, env) {
       );
     }
 
-    // Mark this IP as having used today's free roast + increment global counter
+    // Update the global counters. The roast is already paid for, so a failed
+    // write here must not lose it.
     let totalRoasts = 0;
-    if (env.RATE_LIMIT) {
-      const currentUse = parseInt(await env.RATE_LIMIT.get(rateLimitKey) || '0', 10);
-      await env.RATE_LIMIT.put(rateLimitKey, String(currentUse + 1), { expirationTtl: 86400 });
-
+    try {
       const raw = await env.RATE_LIMIT.get('stats:total_roasts');
       totalRoasts = (parseInt(raw, 10) || 0) + 1;
       await env.RATE_LIMIT.put('stats:total_roasts', String(totalRoasts));
@@ -323,6 +339,8 @@ export async function handleRoast(request, env) {
       const rawTokens = await env.RATE_LIMIT.get('stats:total_tokens');
       const newTotalTokens = (parseInt(rawTokens, 10) || 0) + roastTokens;
       await env.RATE_LIMIT.put('stats:total_tokens', String(newTotalTokens));
+    } catch (err) {
+      console.error('Stats update failed:', err);
     }
 
     const inputTokens = usage.input_tokens || 0;
@@ -353,7 +371,7 @@ export async function handleRoast(request, env) {
   }
 }
 
-export async function handleFetchJd(request) {
+export async function handleFetchJd(request, env) {
   const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
@@ -372,42 +390,25 @@ export async function handleFetchJd(request) {
       );
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 10000);
-
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; CVRoast/1.0)',
-        'Accept': 'text/html,text/plain,application/xhtml+xml',
-      },
-    });
-    clearTimeout(timeout);
-
-    if (!res.ok) {
+    const limit = await takeDailyUse(request, env, 'fetch_jd', MAX_JD_FETCHES);
+    if (limit === 'limited') {
       return new Response(
-        JSON.stringify({ error: 'fetch_failed', message: `Could not fetch URL (HTTP ${res.status}).` }),
-        { status: 422, headers: corsHeaders }
+        JSON.stringify({
+          error: 'rate_limited',
+          message: "You've fetched too many links today. Paste the job description instead.",
+        }),
+        { status: 429, headers: corsHeaders }
+      );
+    }
+    if (limit !== 'ok') {
+      return new Response(
+        JSON.stringify({ error: 'unavailable', message: 'Link fetching is unavailable. Paste the job description instead.' }),
+        { status: 503, headers: corsHeaders }
       );
     }
 
-    const html = await res.text();
-
-    let text = html
-      .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
-      .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
-      .replace(/<nav[^>]*>[\s\S]*?<\/nav>/gi, '')
-      .replace(/<footer[^>]*>[\s\S]*?<\/footer>/gi, '')
-      .replace(/<header[^>]*>[\s\S]*?<\/header>/gi, '')
-      .replace(/<[^>]+>/g, ' ')
-      .replace(/&nbsp;/gi, ' ')
-      .replace(/&amp;/gi, '&')
-      .replace(/&lt;/gi, '<')
-      .replace(/&gt;/gi, '>')
-      .replace(/&quot;/gi, '"')
-      .replace(/&#39;/gi, "'")
-      .replace(/\s+/g, ' ')
-      .trim();
+    const page = await fetchPublicPage(url);
+    let text = (page.isHtml ? htmlToText(page.body) : page.body).replace(/\s+/g, ' ').trim();
 
     if (text.length > 10000) {
       text = text.slice(0, 10000) + '...';
@@ -425,11 +426,14 @@ export async function handleFetchJd(request) {
       { status: 200, headers: corsHeaders }
     );
   } catch (err) {
-    const message = err.name === 'AbortError'
-      ? 'URL took too long to respond (10s timeout).'
-      : 'Could not fetch that URL. Check the link and try again.';
+    if (err instanceof PageFetchError) {
+      return new Response(
+        JSON.stringify({ error: err.code, message: err.message }),
+        { status: err.status, headers: corsHeaders }
+      );
+    }
     return new Response(
-      JSON.stringify({ error: 'fetch_error', message }),
+      JSON.stringify({ error: 'fetch_error', message: 'Could not fetch that URL. Check the link and try again.' }),
       { status: 422, headers: corsHeaders }
     );
   }
