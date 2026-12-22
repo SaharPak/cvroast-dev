@@ -279,8 +279,9 @@ export async function handleRoast(request, env) {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: 'claude-sonnet-4-5-20250929',
-        max_tokens: 4000,
+        model: 'claude-sonnet-5-6',
+        max_tokens: 20000, // includes thinking, which this model cannot turn off
+        output_config: { effort: 'low' },
         system: SYSTEM_PROMPT,
         messages: [{ role: 'user', content: userMessage }],
       }),
@@ -299,10 +300,13 @@ export async function handleRoast(request, env) {
     }
 
     const claudeData = await claudeResponse.json();
-    const markdown = claudeData?.content?.[0]?.text || '';
+    // Thinking blocks can come before the answer; only text blocks have a text field
+    const markdown = (claudeData?.content || []).map(block => block.text || '').join('');
     const usage = claudeData?.usage || {};
 
-    if (!markdown) {
+    // A refusal can arrive partway through, so any text that came with it is incomplete
+    if (!markdown || claudeData.stop_reason === 'refusal') {
+      console.error('No usable roast, stop reason:', claudeData?.stop_reason);
       return new Response(
         JSON.stringify({ error: 'empty_response', message: 'Got an empty response. Try again.' }),
         { status: 502, headers: corsHeaders }
