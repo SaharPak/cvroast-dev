@@ -16,5 +16,19 @@
       "binding": "RATE_LIMIT",
       "id": "b7fc1149eb78448b8ee2c4fcebe40adc"
     }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DAILY_LIMIT",
+        "class_name": "DailyLimit"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["DailyLimit"]
+    }
   ]
 }

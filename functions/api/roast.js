@@ -4,21 +4,26 @@
  * Receives a CV text, calls Claude API with the ai-cv-roast skill rules
  * as the system prompt, returns the scored evaluation as markdown.
  *
- * Rate limit: 3 roasts per IP per UTC day (enforced via Cloudflare KV). A use is
- * counted before the model is called, and no call is made if KV is unavailable.
+ * Rate limit: 3 roasts per IP and 200 in total per UTC day (counted by the DailyLimit
+ * Durable Object). A use is counted before the model is called, and no call is made if
+ * the count is unavailable.
  *
- * Required Cloudflare Pages bindings:
- *   - Environment variable: ANTHROPIC_API_KEY (set in Pages settings)
- *   - KV namespace binding:  RATE_LIMIT (any namespace, just bind it)
+ * Required bindings:
+ *   - Secret:         ANTHROPIC_API_KEY
+ *   - Durable Object: DAILY_LIMIT (limits)
+ *   - KV namespace:   RATE_LIMIT (public totals)
  */
 
-import { takeDailyUse } from '../lib/rate-limit.js';
+import { takeDailyUse, takeSharedDailyUse } from '../lib/rate-limit.js';
 import { fetchPublicPage, htmlToText, PageFetchError } from '../lib/public-fetch.js';
 
 const MAX_FREE_ROASTS = 3;
+const MAX_ROASTS_PER_DAY = 200; // all visitors together; bounds the daily model bill
 const MAX_JD_FETCHES = 20;
 const MAX_CV_CHARS = 50000;
 const MAX_JD_CHARS = 20000;
+
+const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
 const SYSTEM_PROMPT = `You are the CV Roast skill — a research-backed CV evaluator for ALL tech and software roles in 2026. Your job is to roast (constructively) the CV the user pastes.
 
@@ -211,15 +216,6 @@ After:
 Be honest. If the CV is weak, give a low score. Don't inflate to be polite. The user explicitly asked for a roast — they want truth, not flattery. But always include actionable rewrites — never leave them with criticism alone.`;
 
 export async function handleRoast(request, env) {
-
-  // CORS headers for browser fetch
-  const corsHeaders = {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Content-Type': 'application/json',
-  };
-
   try {
     // Parse request body
     const body = await request.json();
@@ -230,7 +226,7 @@ export async function handleRoast(request, env) {
     if (!cvText) {
       return new Response(
         JSON.stringify({ error: 'missing_cv', message: 'Paste your CV text first.' }),
-        { status: 400, headers: corsHeaders }
+        { status: 400, headers: JSON_HEADERS }
       );
     }
 
@@ -240,7 +236,7 @@ export async function handleRoast(request, env) {
           error: 'cv_too_short',
           message: "That's not a CV — paste the full thing (at least a couple of paragraphs).",
         }),
-        { status: 400, headers: corsHeaders }
+        { status: 400, headers: JSON_HEADERS }
       );
     }
 
@@ -250,7 +246,7 @@ export async function handleRoast(request, env) {
           error: 'cv_too_long',
           message: "Your CV is too long (>50K characters). Trim it down — recruiters won't read more than 2 pages anyway.",
         }),
-        { status: 400, headers: corsHeaders }
+        { status: 400, headers: JSON_HEADERS }
       );
     }
 
@@ -260,12 +256,12 @@ export async function handleRoast(request, env) {
           error: 'jd_too_long',
           message: 'That job description is too long (>20K characters). Paste just the role and requirements.',
         }),
-        { status: 400, headers: corsHeaders }
+        { status: 400, headers: JSON_HEADERS }
       );
     }
 
     // Count this use before spending money on the model call
-    const limit = await takeDailyUse(request, env, 'roast', MAX_FREE_ROASTS);
+    let limit = await takeDailyUse(request, env, 'roast', MAX_FREE_ROASTS);
     if (limit === 'limited') {
       return new Response(
         JSON.stringify({
@@ -273,13 +269,15 @@ export async function handleRoast(request, env) {
           message: `You've used all ${MAX_FREE_ROASTS} free roasts for today. Try again in 24 hours, or fork the open-source skill on GitHub for unlimited use: https://github.com/SaharPak/cvroast-dev`,
           remaining: 0,
         }),
-        { status: 429, headers: corsHeaders }
+        { status: 429, headers: JSON_HEADERS }
       );
     }
+    if (limit === 'ok') limit = await takeSharedDailyUse(env, 'roast', MAX_ROASTS_PER_DAY);
     if (limit !== 'ok') {
+      if (limit === 'limited') console.error(`All ${MAX_ROASTS_PER_DAY} roasts for today are used`);
       return new Response(
         JSON.stringify({ error: 'unavailable', message: 'Roasting is unavailable right now. Try again later.' }),
-        { status: 503, headers: corsHeaders }
+        { status: 503, headers: JSON_HEADERS }
       );
     }
 
@@ -312,7 +310,7 @@ export async function handleRoast(request, env) {
           error: 'api_error',
           message: 'The AI is taking a coffee break. Try again in a minute.',
         }),
-        { status: 502, headers: corsHeaders }
+        { status: 502, headers: JSON_HEADERS }
       );
     }
 
@@ -323,7 +321,7 @@ export async function handleRoast(request, env) {
     if (!markdown) {
       return new Response(
         JSON.stringify({ error: 'empty_response', message: 'Got an empty response. Try again.' }),
-        { status: 502, headers: corsHeaders }
+        { status: 502, headers: JSON_HEADERS }
       );
     }
 
@@ -357,7 +355,7 @@ export async function handleRoast(request, env) {
           total: inputTokens + outputTokens,
         },
       }),
-      { status: 200, headers: corsHeaders }
+      { status: 200, headers: JSON_HEADERS }
     );
   } catch (err) {
     console.error('Roast function error:', err);
@@ -366,19 +364,12 @@ export async function handleRoast(request, env) {
         error: 'internal_error',
         message: 'Something broke on our side. Try again, or open an issue on GitHub.',
       }),
-      { status: 500, headers: corsHeaders }
+      { status: 500, headers: JSON_HEADERS }
     );
   }
 }
 
 export async function handleFetchJd(request, env) {
-  const corsHeaders = {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
-    'Content-Type': 'application/json',
-  };
-
   try {
     const body = await request.json();
     const url = (body.url || '').trim();
@@ -386,7 +377,7 @@ export async function handleFetchJd(request, env) {
     if (!url || !/^https?:\/\//i.test(url)) {
       return new Response(
         JSON.stringify({ error: 'invalid_url', message: 'Please provide a valid URL.' }),
-        { status: 400, headers: corsHeaders }
+        { status: 400, headers: JSON_HEADERS }
       );
     }
 
@@ -397,13 +388,13 @@ export async function handleFetchJd(request, env) {
           error: 'rate_limited',
           message: "You've fetched too many links today. Paste the job description instead.",
         }),
-        { status: 429, headers: corsHeaders }
+        { status: 429, headers: JSON_HEADERS }
       );
     }
     if (limit !== 'ok') {
       return new Response(
         JSON.stringify({ error: 'unavailable', message: 'Link fetching is unavailable. Paste the job description instead.' }),
-        { status: 503, headers: corsHeaders }
+        { status: 503, headers: JSON_HEADERS }
       );
     }
 
@@ -417,35 +408,24 @@ export async function handleFetchJd(request, env) {
     if (text.length < 50) {
       return new Response(
         JSON.stringify({ error: 'no_content', message: 'Could not extract meaningful text from that URL.' }),
-        { status: 422, headers: corsHeaders }
+        { status: 422, headers: JSON_HEADERS }
       );
     }
 
     return new Response(
       JSON.stringify({ text }),
-      { status: 200, headers: corsHeaders }
+      { status: 200, headers: JSON_HEADERS }
     );
   } catch (err) {
     if (err instanceof PageFetchError) {
       return new Response(
         JSON.stringify({ error: err.code, message: err.message }),
-        { status: err.status, headers: corsHeaders }
+        { status: err.status, headers: JSON_HEADERS }
       );
     }
     return new Response(
       JSON.stringify({ error: 'fetch_error', message: 'Could not fetch that URL. Check the link and try again.' }),
-      { status: 422, headers: corsHeaders }
+      { status: 422, headers: JSON_HEADERS }
     );
   }
-}
-
-export function handleCors() {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Content-Type',
-    },
-  });
 }

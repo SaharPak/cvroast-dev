@@ -1,14 +1,37 @@
+import { DurableObject } from 'cloudflare:workers';
+
 /**
- * Per-visitor daily limits backed by the RATE_LIMIT KV namespace.
+ * Daily limits, each counted by its own DailyLimit Durable Object.
  *
- * Every limit fails closed: if the binding is missing or KV throws, the caller
+ * All requests for one counter go to the same object, wherever they arrive, so the
+ * count is exact even when requests are sent at the same instant.
+ *
+ * Every limit fails closed: if the binding is missing or the object throws, the caller
  * gets `unavailable` and must refuse the request instead of running it unmetered.
- *
- * KV has no atomic increment, so requests sent at the same instant can each read
- * the same count. This bounds steady use, not a parallel burst.
  */
 
-const DAY_SECONDS = 86400;
+const DAY_MS = 86400000;
+
+export class DailyLimit extends DurableObject {
+  /** Counts one use if fewer than `max` were taken today (UTC). Returns whether it was. */
+  async take(max) {
+    const { storage } = this.ctx;
+    const day = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
+    const saved = storage.kv.get('uses');
+    const used = saved?.day === day ? saved.count : 0;
+    if (used >= max) return false;
+
+    // No await between the read and this write, so no other request can run in between
+    storage.kv.put('uses', { day, count: used + 1 });
+    if (used === 0) await storage.setAlarm(Date.now() + DAY_MS);
+    return true;
+  }
+
+  /** Clears the counter a day after the first use of the last day it was used. */
+  async alarm() {
+    await this.ctx.storage.deleteAll();
+  }
+}
 
 /**
  * The visitor's address, as used in limit keys. An IPv6 customer usually holds a
@@ -28,26 +51,28 @@ export function clientKey(request) {
   return groups.slice(0, 4).map(g => g.replace(/^0+(?=.)/, '')).join(':') + '::/64';
 }
 
-/**
- * Counts one use against today's limit (UTC day), before the work is done.
- * Returns 'ok', 'limited' or 'unavailable'.
- */
-export async function takeDailyUse(request, env, name, max) {
-  if (!env.RATE_LIMIT) {
-    console.error('RATE_LIMIT KV binding is not available');
+async function take(env, key, max) {
+  if (!env.DAILY_LIMIT) {
+    console.error('DAILY_LIMIT Durable Object binding is not available');
     return 'unavailable';
   }
-
-  const today = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
-  const key = `${name}:${clientKey(request)}:${today}`;
-
   try {
-    const used = parseInt(await env.RATE_LIMIT.get(key), 10) || 0;
-    if (used >= max) return 'limited';
-    await env.RATE_LIMIT.put(key, String(used + 1), { expirationTtl: DAY_SECONDS });
-    return 'ok';
+    return (await env.DAILY_LIMIT.getByName(key).take(max)) ? 'ok' : 'limited';
   } catch (err) {
     console.error('Rate limit check failed:', err);
     return 'unavailable';
   }
+}
+
+/**
+ * Counts one use against the visitor's limit for today (UTC day), before the work is
+ * done. Returns 'ok', 'limited' or 'unavailable'.
+ */
+export function takeDailyUse(request, env, name, max) {
+  return take(env, `${name}:${clientKey(request)}`, max);
+}
+
+/** The same, for a limit shared by all visitors. */
+export function takeSharedDailyUse(env, name, max) {
+  return take(env, `${name}:everyone`, max);
 }
